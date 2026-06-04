@@ -1,0 +1,75 @@
+# Ignore logs and runtime output
+/logs/
+*.log
+
+# Generated results and large outputs
+/results_*/
+/results_jobs0/
+/results_jobs1/
+/images/
+/curves/
+/docs/
+jobs0.txt
+jobs1.txt
+
+# Ignore CLAUDE notes and other large markdowns
+CLAUDE.md
+/.claude/
+
+# C/C++ build artifacts and binaries
+*.exe
+*.out
+*.o
+*.obj
+*.dll
+*.lib
+*.a
+*.so
+/build/
+/bin/
+/obj/
+/Debug/
+/Release/
+
+# Common project executables (unversioned)
+/genalg
+/genalg_elitism
+
+# CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+
+# Python cache and virtualenvs
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+env/
+venv/
+.venv/
+pip-wheel-metadata/
+*.egg-info/
+dist/
+
+# IDE and editor configs
+.vscode/
+.vs/
+*.sln
+*.vcxproj*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary and backup files
+*~
+*.tmp
+*.swp
+*.swo
+
+# Jupyter
+.ipynb_checkpoints/
+
