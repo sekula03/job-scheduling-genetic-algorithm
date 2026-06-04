@@ -18,7 +18,6 @@
 
 constexpr int MAX_SERVERS_CAP = 16;
 
-/* ── runtime configuration ─────────────────────────────────────── */
 struct GAParams {
     int    pop_size        = 10000;
     int    mating_pool     = 2000;  // populated from -m %% during arg parsing
@@ -28,12 +27,8 @@ struct GAParams {
     int    time_limit      = 720;
     int    servers         = 2;
     int    seed_count      = 0;     // populated from -k %% during arg parsing
-    std::string curve_out_path;     // if non-empty, write per-restart curve
-                                    // of the best-fitness restart to PATH
-                                    // (always; independent of disk record)
 };
 
-/* ── PRNG (xorshift64) ────────────────────────────────────────── */
 class RNG {
 public:
     explicit RNG(uint64_t seed = 1) { this->seed(seed); }
@@ -68,7 +63,6 @@ private:
 
 static RNG rng;
 
-/* ── hash set for unique solutions ─────────────────────────────── */
 class SolHashSet {
 public:
     int count     = 0;
@@ -146,8 +140,7 @@ private:
     }
 
     // Single-pass: relabel servers canonically AND compute FNV-1a hash
-    // of the resulting bytes. Equivalent to canonicalize() + hash() but
-    // avoids a second walk over the n-element buffer.
+    // of the resulting bytes.
     unsigned canonicalize_and_hash(const int *raw, int *canon) const
     {
         int map[MAX_SERVERS_CAP];
@@ -209,7 +202,6 @@ private:
     std::vector<int>  canon_buf_;
 };
 
-/* ── HyperLogLog cardinality estimator ─────────────────────────── */
 class HyperLogLog {
     static constexpr int P = 14;
     static constexpr int M = 1 << P;
@@ -296,7 +288,6 @@ private:
     std::vector<int> canon_buf_;
 };
 
-/* ── fitness ───────────────────────────────────────────────────── */
 static long long evaluate(const int *genes, const long long *times, int n, int m)
 {
     long long loads[m] = {0};
@@ -308,7 +299,6 @@ static long long evaluate(const int *genes, const long long *times, int n, int m
     return max_load;
 }
 
-/* ── population initialisation strategies ──────────────────────── */
 static void init_random(int *genes, int n, int m)
 {
     for (int j = 0; j < n; j++) genes[j] = rng.rand_int(m);
@@ -321,7 +311,7 @@ static void init_lpt(int *genes, const long long *times, int n, int m)
     std::sort(idx.begin(), idx.end(),
               [&](int a, int b) { return times[a] > times[b]; });
 
-    long long loads[MAX_SERVERS_CAP] = {0};
+    long long loads[m] = {0};
     for (int i = 0; i < n; i++) {
         int best = 0;
         for (int s = 1; s < m; s++)
@@ -338,7 +328,7 @@ static void init_rand_perm_greedy(int *genes, const long long *times, int n, int
     for (int i = n - 1; i > 0; i--)
         std::swap(perm[i], perm[rng.rand_int(i + 1)]);
 
-    long long loads[MAX_SERVERS_CAP] = {0};
+    long long loads[m] = {0};
     for (int i = 0; i < n; i++) {
         int best = 0;
         for (int s = 1; s < m; s++)
@@ -400,134 +390,174 @@ struct ConvergenceCurve {
     std::vector<long long> change_values;
 };
 
-struct ResultData {
-    long long best_fitness = LLONG_MAX;
-    int unique_solutions = 0;
+// On-disk best-result record for one (instance, server-count) pair; mirrors
+// the m<N>.json sidecar.
+struct Record {
+    long long        best_fitness     = LLONG_MAX;
+    int              unique_solutions = 0;
     std::vector<int> solution;
     ConvergenceCurve curve;
-    bool dirty = false;
-
-    // Keep only the single best curve: lowest fitness, ties broken by faster
-    // convergence (smaller converge_gen).
-    void try_add_curve(long long restart_best, const ConvergenceCurve &cc)
-    {
-        if (restart_best > best_fitness) return;
-
-        if (restart_best < best_fitness) {
-            best_fitness = restart_best;
-            curve = cc;
-            dirty = true;
-        } else if (curve.change_gens.empty() ||
-                   cc.converge_gen < curve.converge_gen) {
-            curve = cc;
-            dirty = true;
-        }
-    }
-
-    void read_json(const char *path)
-    {
-        std::ifstream f(path);
-        if (!f) return;
-
-        std::string content((std::istreambuf_iterator<char>(f)),
-                             std::istreambuf_iterator<char>());
-
-        auto find_int = [&](const char *key) -> long long {
-            std::string k = std::string("\"") + key + "\"";
-            auto pos = content.find(k);
-            if (pos == std::string::npos) return LLONG_MAX;
-            pos = content.find(':', pos);
-            if (pos == std::string::npos) return LLONG_MAX;
-            return std::atoll(content.c_str() + pos + 1);
-        };
-
-        best_fitness = find_int("best_fitness");
-        unique_solutions = static_cast<int>(find_int("unique_solutions"));
-        if (unique_solutions < 0) unique_solutions = 0;
-
-        long long cg = find_int("converge_gen");
-        curve.converge_gen = (cg == LLONG_MAX) ? 0 : static_cast<int>(cg);
-
-        auto find_array = [&](const char *key) -> std::pair<size_t, size_t> {
-            std::string k = std::string("\"") + key + "\"";
-            auto pos = content.find(k);
-            if (pos == std::string::npos) return {std::string::npos, std::string::npos};
-            auto bstart = content.find('[', pos);
-            if (bstart == std::string::npos) return {std::string::npos, std::string::npos};
-            auto bend = content.find(']', bstart);
-            return {bstart + 1, bend};
-        };
-
-        auto [ss, se] = find_array("solution");
-        if (ss != std::string::npos) {
-            std::istringstream iss(content.substr(ss, se - ss));
-            char c; int v;
-            while (iss >> v) { solution.push_back(v); iss >> c; }
-        }
-
-        auto [gs, ge] = find_array("change_gens");
-        if (gs != std::string::npos) {
-            std::istringstream iss(content.substr(gs, ge - gs));
-            char c; int v;
-            while (iss >> v) { curve.change_gens.push_back(v); iss >> c; }
-        }
-
-        auto [vs, ve] = find_array("change_values");
-        if (vs != std::string::npos) {
-            std::istringstream iss(content.substr(vs, ve - vs));
-            char c; long long v;
-            while (iss >> v) { curve.change_values.push_back(v); iss >> c; }
-        }
-    }
-
-    void write_json(const char *path) const
-    {
-        std::FILE *f = std::fopen(path, "w");
-        if (!f) {
-            std::fprintf(stderr, "Warning: could not write %s\n", path);
-            return;
-        }
-
-        std::fprintf(f, "{\n");
-        std::fprintf(f, "  \"best_fitness\": %lld,\n", best_fitness);
-        std::fprintf(f, "  \"unique_solutions\": %d,\n", unique_solutions);
-
-        std::fprintf(f, "  \"solution\": [");
-        for (size_t i = 0; i < solution.size(); i++)
-            std::fprintf(f, "%s%d", i ? ", " : "", solution[i]);
-        std::fprintf(f, "],\n");
-
-        std::fprintf(f, "  \"converge_gen\": %d,\n", curve.converge_gen);
-
-        std::fprintf(f, "  \"change_gens\": [");
-        for (size_t i = 0; i < curve.change_gens.size(); i++)
-            std::fprintf(f, "%s%d", i ? ", " : "", curve.change_gens[i]);
-        std::fprintf(f, "],\n");
-
-        std::fprintf(f, "  \"change_values\": [");
-        for (size_t i = 0; i < curve.change_values.size(); i++)
-            std::fprintf(f, "%s%lld", i ? ", " : "", curve.change_values[i]);
-        std::fprintf(f, "]\n");
-
-        std::fprintf(f, "}\n");
-        std::fclose(f);
-    }
 };
 
-/* ── run GA ────────────────────────────────────────────────────── */
-static int run_ga(const std::vector<long long> &times, int n, int m,
-                  const GAParams &p,
-                  SolHashSet &shs,
-                  long long &best_fit_out,
-                  ResultData &result,
-                  double &elapsed_sec_out,
-                  ConvergenceCurve &local_best_curve_out)
+static void read_json(Record &rec, const char *path)
 {
+    std::ifstream f(path);
+    if (!f) return;
+
+    std::string content((std::istreambuf_iterator<char>(f)),
+                         std::istreambuf_iterator<char>());
+
+    auto find_int = [&](const char *key) -> long long {
+        std::string k = std::string("\"") + key + "\"";
+        auto pos = content.find(k);
+        if (pos == std::string::npos) return LLONG_MAX;
+        pos = content.find(':', pos);
+        if (pos == std::string::npos) return LLONG_MAX;
+        return std::atoll(content.c_str() + pos + 1);
+    };
+
+    rec.best_fitness = find_int("best_fitness");
+    rec.unique_solutions = static_cast<int>(find_int("unique_solutions"));
+    if (rec.unique_solutions < 0) rec.unique_solutions = 0;
+
+    long long cg = find_int("converge_gen");
+    rec.curve.converge_gen = (cg == LLONG_MAX) ? 0 : static_cast<int>(cg);
+
+    auto find_array = [&](const char *key) -> std::pair<size_t, size_t> {
+        std::string k = std::string("\"") + key + "\"";
+        auto pos = content.find(k);
+        if (pos == std::string::npos) return {std::string::npos, std::string::npos};
+        auto bstart = content.find('[', pos);
+        if (bstart == std::string::npos) return {std::string::npos, std::string::npos};
+        auto bend = content.find(']', bstart);
+        return {bstart + 1, bend};
+    };
+
+    auto [ss, se] = find_array("solution");
+    if (ss != std::string::npos) {
+        std::istringstream iss(content.substr(ss, se - ss));
+        char c; int v;
+        while (iss >> v) { rec.solution.push_back(v); iss >> c; }
+    }
+
+    auto [gs, ge] = find_array("change_gens");
+    if (gs != std::string::npos) {
+        std::istringstream iss(content.substr(gs, ge - gs));
+        char c; int v;
+        while (iss >> v) { rec.curve.change_gens.push_back(v); iss >> c; }
+    }
+
+    auto [vs, ve] = find_array("change_values");
+    if (vs != std::string::npos) {
+        std::istringstream iss(content.substr(vs, ve - vs));
+        char c; long long v;
+        while (iss >> v) { rec.curve.change_values.push_back(v); iss >> c; }
+    }
+}
+
+static void write_json(const Record &rec, const char *path)
+{
+    std::FILE *f = std::fopen(path, "w");
+    if (!f) {
+        std::fprintf(stderr, "Warning: could not write %s\n", path);
+        return;
+    }
+
+    std::fprintf(f, "{\n");
+    std::fprintf(f, "  \"best_fitness\": %lld,\n", rec.best_fitness);
+    std::fprintf(f, "  \"unique_solutions\": %d,\n", rec.unique_solutions);
+
+    std::fprintf(f, "  \"solution\": [");
+    for (size_t i = 0; i < rec.solution.size(); i++)
+        std::fprintf(f, "%s%d", i ? ", " : "", rec.solution[i]);
+    std::fprintf(f, "],\n");
+
+    std::fprintf(f, "  \"converge_gen\": %d,\n", rec.curve.converge_gen);
+    std::fprintf(f, "  \"change_gens\": [");
+    for (size_t i = 0; i < rec.curve.change_gens.size(); i++)
+        std::fprintf(f, "%s%d", i ? ", " : "", rec.curve.change_gens[i]);
+    std::fprintf(f, "],\n");
+    std::fprintf(f, "  \"change_values\": [");
+    for (size_t i = 0; i < rec.curve.change_values.size(); i++)
+        std::fprintf(f, "%s%lld", i ? ", " : "", rec.curve.change_values[i]);
+    std::fprintf(f, "]\n");
+
+    std::fprintf(f, "}\n");
+    std::fclose(f);
+}
+
+static int lock_acquire(const char *path)
+{
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd != -1) flock(fd, LOCK_EX);
+    return fd;
+}
+
+static void lock_release(int fd)
+{
+    if (fd != -1) {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+// Lock, re-read disk, keep-best merge, write; the lock spans read+decide+write
+// so concurrent processes can't clobber a better value. Returns true if written.
+static bool commit_if_best(const Record &mine, const char *path)
+{
+    int lock_fd = lock_acquire(path);
+
+    Record disk;
+    read_json(disk, path);
+
+    bool changed = false;
+    if (mine.best_fitness < disk.best_fitness && !mine.solution.empty()) {
+        disk = mine;
+        changed = true;
+    } else if (mine.best_fitness == disk.best_fitness) {
+        if (disk.solution.empty() && !mine.solution.empty()) {
+            disk.solution = mine.solution;
+            changed = true;
+        }
+        if (mine.unique_solutions > disk.unique_solutions) {
+            disk.unique_solutions = mine.unique_solutions;
+            changed = true;
+        }
+        // Adopt our curve only if it converged faster than the disk one.
+        if (!mine.curve.change_gens.empty() &&
+            (disk.curve.change_gens.empty() ||
+             mine.curve.converge_gen < disk.curve.converge_gen)) {
+            disk.curve = mine.curve;
+            changed = true;
+        }
+    }
+
+    if (changed) write_json(disk, path);
+    lock_release(lock_fd);
+    return changed;
+}
+
+/* ── run GA ────────────────────────────────────────────────────── */
+// All outputs of a run. `record` is the persistable subset (best_fitness,
+// unique_solutions, solution, curve); the rest are ephemeral run metrics.
+struct GAResult {
+    Record record;
+    double elapsed_sec   = 0.0;
+    int    restarts_done = 0;
+    int    first_gen     = -1;
+};
+
+static GAResult run_ga(const std::vector<long long> &times, const GAParams &p)
+{
+    GAResult out;
+    SolHashSet shs(n);
     using clock = std::chrono::steady_clock;
     const auto start_time = clock::now();
     const auto deadline = start_time +
         std::chrono::duration<double>(p.time_limit * 60.0);
 
+    int n = static_cast<int>(times.size());
+    int m = p.servers;
     const double mutation_rate = 1.0 / n;
 
     std::vector<int>       pop(p.pop_size * n);
@@ -553,12 +583,11 @@ static int run_ga(const std::vector<long long> &times, int n, int m,
     int g_idx = 0;
     int restarts_done = 0;
 
-    // Run-local tracker for -C sidecar dump. We keep the per-restart curve
-    // of the lowest restart_best seen this run; on a tie, prefer the
+    // Run-local tracker for the output record's curve: keep the per-restart
+    // curve of the lowest restart_best seen this run; on a tie, prefer the
     // restart that converged faster (smaller converge_gen).
     long long local_best_fit = LLONG_MAX;
     int       local_best_cg  = INT_MAX;
-    local_best_curve_out = ConvergenceCurve{};
 
     // Append a transition point (generation, new running best) to the curve.
     auto record_change = [&](int gen, long long value) {
@@ -642,15 +671,15 @@ static int run_ga(const std::vector<long long> &times, int n, int m,
         }
 
         restarts_done++;
-        result.try_add_curve(restart_best, restart_curve);
 
-        // Update run-local best curve (independent of disk record).
+        // Track the run's best curve: lowest restart_best, ties broken by
+        // faster convergence. This is what gets merged to disk.
         if (restart_best < local_best_fit ||
             (restart_best == local_best_fit &&
              restart_curve.converge_gen < local_best_cg)) {
             local_best_fit = restart_best;
             local_best_cg = restart_curve.converge_gen;
-            local_best_curve_out = restart_curve;
+            out.record.curve = restart_curve;
         }
 
         std::fprintf(stderr, "  r=%d  local_best=%lld  converged_at_gen=%d/%d%s\n",
@@ -661,9 +690,14 @@ static int run_ga(const std::vector<long long> &times, int n, int m,
     }
 
     auto end_time = clock::now();
-    elapsed_sec_out = std::chrono::duration<double>(end_time - start_time).count();
-    best_fit_out = best_fit;
-    return restarts_done;
+    out.elapsed_sec             = std::chrono::duration<double>(end_time - start_time).count();
+    out.restarts_done           = restarts_done;
+    out.record.best_fitness     = best_fit;
+    out.record.unique_solutions = shs.count;
+    out.first_gen               = shs.first_gen;
+    const int *sol = shs.get_first_solution();
+    if (sol) out.record.solution.assign(sol, sol + n);
+    return out;
 }
 
 // read input file (whitespace-separated values)
@@ -714,8 +748,6 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
             p.time_limit = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-k") == 0 && i + 1 < argc)
             seed_pct = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "-C") == 0 && i + 1 < argc)
-            p.curve_out_path = argv[++i];
     }
 
     if (p.servers < 2 || p.servers > MAX_SERVERS_CAP) {
@@ -750,32 +782,15 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
     return 0;
 }
 
-// derive output directory from input filename
-static std::string make_results_dir(const std::string &input_file)
+// strip directory and extension from input path -> bare instance label
+static std::string input_basename(const std::string &input_file)
 {
     std::string base = input_file;
     auto slash = base.find_last_of("/\\");
     if (slash != std::string::npos) base = base.substr(slash + 1);
     auto dot = base.find_last_of('.');
     if (dot != std::string::npos) base = base.substr(0, dot);
-    return "results_" + base;
-}
-
-// Used to serialize the "re-read JSON, decide, maybe write" critical
-// section across concurrent genalg processes.
-static int lock_acquire(const char *path)
-{
-    int fd = open(path, O_RDWR | O_CREAT, 0644);
-    if (fd != -1) flock(fd, LOCK_EX);
-    return fd;
-}
-
-static void lock_release(int fd)
-{
-    if (fd != -1) {
-        flock(fd, LOCK_UN);
-        close(fd);
-    }
+    return base;
 }
 
 /* ── main ─────────────────────────────────────────────────────── */
@@ -789,8 +804,6 @@ static void lock_release(int fd)
       -c  N     Crossover rate %           (default: 90)
       -r  N     Max restarts (0=unlimited)  (default: 0)
       -t  N     Time limit in minutes (>=1) (default: 720)
-      -C  PATH  Write best-restart per-restart curve to PATH as JSON
-                (always; independent of disk record)
 */
 int main(int argc, char **argv)
 {
@@ -805,10 +818,9 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "Error: could not read %s\n", input_file.c_str());
         return 1;
     }
-    int n = static_cast<int>(times.size());
     int m = params.servers;
 
-    std::string results_dir = make_results_dir(input_file);
+    std::string results_dir = "results_" + input_basename(input_file);
 
     std::string restarts_str = (params.restarts > 0)
         ? std::to_string(params.restarts)
@@ -819,112 +831,44 @@ int main(int argc, char **argv)
                  " TIME=%dmin\n",
                  params.pop_size, params.mating_pool, params.num_generations,
                  restarts_str.c_str(),
-                 params.crossover_rate * 100.0, n, m,
-                 params.time_limit);
-
-    long long best_fit;
-    double elapsed_sec = 0;
-    SolHashSet shs(n);
+                 params.crossover_rate * 100.0,
+                 static_cast<int>(times.size()),
+                 m, params.time_limit);
 
     char json_path[512];
     mkdir(results_dir.c_str(), 0755);
     std::snprintf(json_path, sizeof(json_path), "%s/m%d.json",
                   results_dir.c_str(), m);
 
-    ResultData result;
-    result.read_json(json_path);
-
     std::fprintf(stderr, "Running GA for %d servers...\n", m);
-    ConvergenceCurve local_best_curve;
-    int restarts_done = run_ga(times, n, m, params, shs, best_fit, result,
-                               elapsed_sec, local_best_curve);
+    GAResult run = run_ga(times, params);
+    const Record &rec = run.record;
     std::fprintf(stderr, "  Best fitness: %lld  (%d unique optimal solutions)\n",
-                 best_fit, shs.count);
+                 rec.best_fitness, rec.unique_solutions);
     std::fprintf(stderr, "  Elapsed: %.1fs  Restarts completed: %d\n",
-                 elapsed_sec, restarts_done);
+                 run.elapsed_sec, run.restarts_done);
 
-    // Sidecar curve dump if -C PATH set (always; independent of disk record).
-    if (!params.curve_out_path.empty() && !local_best_curve.change_gens.empty()) {
-        std::FILE *cf = std::fopen(params.curve_out_path.c_str(), "w");
-        if (!cf) {
-            std::fprintf(stderr, "Warning: could not write curve to %s\n",
-                         params.curve_out_path.c_str());
-        } else {
-            std::fprintf(cf, "{\n");
-            std::fprintf(cf, "  \"best_fitness\": %lld,\n", best_fit);
-            std::fprintf(cf, "  \"converge_gen\": %d,\n",
-                         local_best_curve.converge_gen);
-            std::fprintf(cf, "  \"change_gens\": [");
-            for (size_t j = 0; j < local_best_curve.change_gens.size(); j++)
-                std::fprintf(cf, "%s%d", j ? ", " : "",
-                             local_best_curve.change_gens[j]);
-            std::fprintf(cf, "],\n");
-            std::fprintf(cf, "  \"change_values\": [");
-            for (size_t j = 0; j < local_best_curve.change_values.size(); j++)
-                std::fprintf(cf, "%s%lld", j ? ", " : "",
-                             local_best_curve.change_values[j]);
-            std::fprintf(cf, "]\n}\n");
-            std::fclose(cf);
-            std::fprintf(stderr, "  Curve written: %s (%zu change points)\n",
-                         params.curve_out_path.c_str(),
-                         local_best_curve.change_gens.size());
-        }
-    }
+    // Per-run full-record dump: every run writes its own JSON (same schema as
+    // the best-solution file) to an auto-named path under runs_<input>/.
+    std::string runs_dir = "runs_" + input_basename(input_file);
+    mkdir(runs_dir.c_str(), 0755);
+    char ts[32];
+    std::time_t now = std::time(nullptr);
+    std::strftime(ts, sizeof(ts), "%Y%m%d_%H%M%S", std::localtime(&now));
+    char output_path[512];
+    std::snprintf(output_path, sizeof(output_path), "%s/output_m%d_%s_%d.json",
+                  runs_dir.c_str(), m, ts, static_cast<int>(getpid()));
+    write_json(rec, output_path);
+    std::fprintf(stderr, "  Output written: %s\n", output_path);
 
-    const int *sol = shs.get_first_solution();
-
-    // Lock + re-read + decide + write. Without this, concurrent procs
-    // racing on the same JSON can clobber a better value with a worse
-    // one (each proc caches disk_best at startup and never re-checks).
-    int lock_fd = lock_acquire(json_path);
-
-    ResultData fresh;
-    fresh.read_json(json_path);
-
-    bool changed = false;
-
-    if (best_fit < fresh.best_fitness && sol) {
-        fresh.best_fitness = best_fit;
-        fresh.unique_solutions = shs.count;
-        fresh.solution.assign(sol, sol + n);
-        // result.curve is guaranteed to be at this best_fit because
-        // try_add_curve replaced it on improvement during the run.
-        fresh.curve = result.curve;
-        changed = true;
-    } else if (best_fit == fresh.best_fitness) {
-        if (fresh.solution.empty() && sol) {
-            fresh.solution.assign(sol, sol + n);
-            changed = true;
-        }
-        if (shs.count > fresh.unique_solutions) {
-            fresh.unique_solutions = shs.count;
-            changed = true;
-        }
-        // Take our curve if it is at our best_fit and converged faster than
-        // the one already on disk. result.curve is at best_fit only when our
-        // run updated result during the run (result.best_fitness == best_fit).
-        if (result.best_fitness == best_fit && !result.curve.change_gens.empty() &&
-            (fresh.curve.change_gens.empty() ||
-             result.curve.converge_gen < fresh.curve.converge_gen)) {
-            fresh.curve = result.curve;
-            changed = true;
-        }
-    }
-    // best_fit > fresh.best_fitness: fresh disk has a better value than
-    // our run; do not write anything.
-
-    if (changed) {
-        fresh.write_json(json_path);
+    if (commit_if_best(rec, json_path))
         std::fprintf(stderr, "  Result updated: %s\n", json_path);
-    }
 
-    lock_release(lock_fd);
-
-    std::printf("best_fitness=%lld\n", best_fit);
-    std::printf("unique_solutions=%d\n", shs.count);
-    std::printf("first_found_gen=%d\n", shs.first_gen);
-    std::printf("elapsed_sec=%.1f\n", elapsed_sec);
-    std::printf("restarts_completed=%d\n", restarts_done);
+    std::printf("best_fitness=%lld\n", rec.best_fitness);
+    std::printf("unique_solutions=%d\n", rec.unique_solutions);
+    std::printf("first_found_gen=%d\n", run.first_gen);
+    std::printf("elapsed_sec=%.1f\n", run.elapsed_sec);
+    std::printf("restarts_completed=%d\n", run.restarts_done);
 
     return 0;
 }
