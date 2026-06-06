@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include "json.hpp"
 
 constexpr int MAX_SERVERS_CAP = 16;
 
@@ -55,45 +56,98 @@ private:
 
 class SolHashSet {
 public:
-    int count     = 0;
-    int first_gen = -1;
-    int best_fit  = INT_MAX;
-
-    SolHashSet() = default;
-
     explicit SolHashSet(int n)
         : n_(n), capacity_(256), mask_(capacity_ - 1),
           keys_(capacity_ * n_, 0),
           used_(capacity_, 0),
+          hashes_(capacity_, 0),
           canon_buf_(n_) {}
-
-    void clear()
-    {
-        count = 0;
-        first_gen = -1;
-        first_slot_ = -1;
-        std::fill(used_.begin(), used_.end(), 0);
-    }
 
     void offer(const char *genes, int fitness, int gen)
     {
-        if (fitness > best_fit) return;
-        unsigned h = canonicalize_and_hash(genes);
-        if (fitness < best_fit) {
-            best_fit = fitness;
+        if (fitness > best_fitness_) return;
+        if (fitness < best_fitness_) {
+            best_fitness_ = fitness;
             clear();
         }
-        insert(h, gen);
+        insert(genes, gen);
     }
 
-    const char *get_first_solution() const
+    const char *solution() const
     {
-        if (first_slot_ == -1) return nullptr;
-        return keys_.data() + first_slot_ * n_;
+        if (sol_slot_ == -1) return nullptr;
+        return keys_.data() + sol_slot_ * n_;
     }
+
+    int count() const { return count_; }
+
+    int first_gen() const { return first_gen_; }
+
+    int best_fitness() const { return best_fitness_; }
 
 private:
-    // FNV-1a 32-bit: fold one byte into the running hash.
+    void clear()
+    {
+        count_ = 0;
+        first_gen_ = -1;
+        sol_slot_ = -1;
+        capacity_ = 256;
+        mask_ = capacity_ - 1;
+        keys_.assign(capacity_ * n_, 0);
+        used_.assign(capacity_, 0);
+        hashes_.assign(capacity_, 0);
+    }
+
+    void insert(const char *genes, int gen)
+    {
+        if (count_ * 4 >= capacity_ * 3)
+            resize();
+
+        unsigned h = canonicalize_and_hash(genes);
+        int idx = h & mask_;
+        while (used_[idx]) {
+            if (std::memcmp(keys_.data() + idx * n_, canon_buf_.data(), n_) == 0)
+                return;
+            idx = (idx + 1) & mask_;
+        }
+
+        std::memcpy(keys_.data() + idx * n_, canon_buf_.data(), n_);
+        hashes_[idx] = h;
+        used_[idx] = 1;
+        if (count_ == 0) first_gen_ = gen;
+        count_++;
+        sol_slot_ = idx;
+    }
+
+    void resize()
+    {
+        int old_cap     = capacity_;
+        auto old_keys   = std::move(keys_);
+        auto old_used   = std::move(used_);
+        auto old_hashes = std::move(hashes_);
+
+        capacity_ *= 2;
+        mask_ = capacity_ - 1;
+        keys_.assign(capacity_ * n_, 0);
+        used_.assign(capacity_, 0);
+        hashes_.assign(capacity_, 0);
+        count_ = 0;
+
+        for (int i = 0; i < old_cap; i++) {
+            if (!old_used[i]) continue;
+            const char *k = old_keys.data() + i * n_;
+            unsigned h = old_hashes[i];
+            int idx = h & mask_;
+            while (used_[idx])
+                idx = (idx + 1) & mask_;
+            std::memcpy(keys_.data() + idx * n_, k, n_);
+            hashes_[idx] = h;
+            used_[idx] = 1;
+            count_++;
+            sol_slot_ = idx;
+        }
+    }
+
     static inline unsigned fnv_mix(unsigned h, char v)
     {
         h ^= static_cast<unsigned char>(v);
@@ -101,94 +155,32 @@ private:
         return h;
     }
 
-    // Single-pass: relabel servers canonically AND compute FNV-1a hash
-    // of the resulting bytes.
     unsigned canonicalize_and_hash(const char *raw)
     {
         char map[MAX_SERVERS_CAP];
         std::fill(map, map + MAX_SERVERS_CAP, (char)0xff);
-
         char next_label = 0;
         unsigned h = 2166136261u;
         for (int i = 0; i < n_; i++) {
             int ri = raw[i];
-            char label = map[ri];
-            if (label == (char)0xff) {
-                label = next_label++;
-                map[ri] = label;
-            }
-            canon_buf_[i] = label;
+            if (map[ri] == (char)0xff) map[ri] = next_label++;
+            canon_buf_[i] = map[ri];
             h = fnv_mix(h, canon_buf_[i]);
         }
         return h;
     }
 
-    // FNV-1a 32-bit hash (used only by resize() for rehashing existing keys)
-    unsigned hash(const char *data) const
-    {
-        unsigned h = 2166136261u;
-        for (int i = 0; i < n_; i++)
-            h = fnv_mix(h, data[i]);
-        return h;
-    }
-
-    bool insert(unsigned h, int gen)
-    {
-        if (count * 4 >= capacity_ * 3)
-            resize();
-
-        int idx = h & mask_;
-        while (used_[idx]) {
-            if (std::memcmp(keys_.data() + idx * n_, canon_buf_.data(), n_) == 0)
-                return false;
-            idx = (idx + 1) & mask_;
-        }
-
-        std::memcpy(keys_.data() + idx * n_, canon_buf_.data(), n_);
-        used_[idx] = 1;
-        count++;
-        if (first_slot_ == -1) {
-            first_slot_ = idx;
-            first_gen = gen;
-        }
-        return true;
-    }
-
-    void resize()
-    {
-        int old_cap   = capacity_;
-        int old_first = first_slot_;
-        auto old_keys = std::move(keys_);
-        auto old_used = std::move(used_);
-
-        capacity_ *= 2;
-        mask_ = capacity_ - 1;
-        keys_.assign(capacity_ * n_, 0);
-        used_.assign(capacity_, 0);
-        first_slot_ = -1;
-        count = 0;
-
-        for (int i = 0; i < old_cap; i++) {
-            if (!old_used[i]) continue;
-            const char *k = old_keys.data() + i * n_;
-            unsigned h = hash(k);
-            int idx = h & mask_;
-            while (used_[idx])
-                idx = (idx + 1) & mask_;
-            std::memcpy(keys_.data() + idx * n_, k, n_);
-            used_[idx] = 1;
-            count++;
-            if (i == old_first) first_slot_ = idx;
-        }
-    }
-
+    int first_gen_ = -1;
+    int best_fitness_  = INT_MAX;
+    int count_      = 0;
     int n_          = 0;
     int capacity_   = 0;
     int mask_       = 0;
-    int first_slot_ = -1;
-    std::vector<char> keys_;
-    std::vector<char> used_;
-    std::vector<char> canon_buf_;
+    int sol_slot_ = -1;
+    std::vector<char>     keys_;
+    std::vector<char>     used_;
+    std::vector<unsigned> hashes_;
+    std::vector<char>     canon_buf_;
 };
 
 class HyperLogLog {
@@ -198,31 +190,24 @@ class HyperLogLog {
     static constexpr uint64_t W_MASK       = (1ULL << BUCKET_SHIFT) - 1;
 
 public:
-    int first_gen = -1;
-    int best_fit  = INT_MAX;
-
-    HyperLogLog() = default;
-
     explicit HyperLogLog(int n) : n_(n), canon_buf_(n) {}
-
-    void clear()
-    {
-        std::fill(regs_, regs_ + M, 0);
-        first_gen = -1;
-    }
 
     void offer(const char *genes, int fitness, int gen)
     {
-        if (fitness > best_fit) return;
-        canonicalize(genes);
-        if (fitness < best_fit) {
-            best_fit = fitness;
+        if (fitness > best_fitness_) return;
+        if (fitness < best_fitness_) {
+            best_fitness_ = fitness;
             clear();
         }
-        add(gen);
+        insert(genes, gen);
     }
 
-    double estimate() const
+    const char *solution() const
+    {
+        return first_gen_ == -1 ? nullptr : sol_buf_.data();
+    }
+
+    int count() const
     {
         double alpha = 0.7213 / (1.0 + 1.079 / M);
         double sum = 0;
@@ -237,45 +222,59 @@ public:
         return est;
     }
 
+    int first_gen() const { return first_gen_; }
+
+    int best_fitness() const { return best_fitness_; }
+
 private:
-    void canonicalize(const char *raw)
+    void clear()
     {
-        char map[MAX_SERVERS_CAP];
-        std::fill(map, map + MAX_SERVERS_CAP, (char)0xff);
-        char next_label = 0;
-        for (int i = 0; i < n_; i++) {
-            int ri = raw[i];
-            if (map[ri] == (char)0xff) map[ri] = next_label++;
-            canon_buf_[i] = map[ri];
-        }
+        std::fill(regs_, regs_ + M, 0);
+        first_gen_ = -1;
     }
 
-    // FNV-1a 64-bit hash
-    uint64_t hash(const char *data) const
+    void insert(const char *genes, int gen)
     {
-        uint64_t h = 14695981039346656037ULL;
-        for (int i = 0; i < n_; i++) {
-            h ^= static_cast<unsigned char>(data[i]);
-            h *= 1099511628211ULL;
-        }
-        return h;
-    }
-
-    void add(int gen)
-    {
-        uint64_t h = hash(canon_buf_.data());
+        uint64_t h = canonicalize_and_hash(genes);
+        if (first_gen_ == -1)
+            sol_buf_.assign(canon_buf_.begin(), canon_buf_.end());
         int bucket = static_cast<int>(h >> BUCKET_SHIFT);
         uint64_t w = h & W_MASK;
         int rho = (w == 0) ? (BUCKET_SHIFT + 1) : (__builtin_clzll(w) - P + 1);
         if (rho > regs_[bucket])
             regs_[bucket] = static_cast<unsigned char>(rho);
-        if (first_gen == -1 || gen < first_gen)
-            first_gen = gen;
+        if (first_gen_ == -1 || gen < first_gen_)
+            first_gen_ = gen;
     }
 
+    static inline uint64_t fnv64_mix(uint64_t h, char v)
+    {
+        h ^= static_cast<unsigned char>(v);
+        h *= 1099511628211ULL;
+        return h;
+    }
+
+    uint64_t canonicalize_and_hash(const char *raw)
+    {
+        char map[MAX_SERVERS_CAP];
+        std::fill(map, map + MAX_SERVERS_CAP, (char)0xff);
+        char next_label = 0;
+        uint64_t h = 14695981039346656037ULL;
+        for (int i = 0; i < n_; i++) {
+            int ri = raw[i];
+            if (map[ri] == (char)0xff) map[ri] = next_label++;
+            canon_buf_[i] = map[ri];
+            h = fnv64_mix(h, canon_buf_[i]);
+        }
+        return h;
+    }
+
+    int first_gen_ = -1;
+    int best_fitness_  = INT_MAX;
     int n_ = 0;
     unsigned char regs_[M] {};
     std::vector<char> canon_buf_;
+    std::vector<char> sol_buf_;
 };
 
 static int evaluate(const char *genes, const int *times, int n, int m)
@@ -388,8 +387,6 @@ struct ConvergenceCurve {
     std::vector<int> change_values;
 };
 
-// On-disk best-result record for one (instance, server-count) pair; mirrors
-// the m<N>.json sidecar.
 struct Record {
     int best_fitness = INT_MAX;
     int unique_solutions = 0;
@@ -401,87 +398,37 @@ static void read_json(Record &rec, const char *path)
 {
     std::ifstream f(path);
     if (!f) return;
+    auto j = nlohmann::json::parse(f, nullptr, false);
+    if (j.is_discarded()) return;
 
-    std::string content((std::istreambuf_iterator<char>(f)),
-                         std::istreambuf_iterator<char>());
+    rec.best_fitness       = j.value("best_fitness", INT_MAX);
+    rec.unique_solutions   = std::max(0, j.value("unique_solutions", 0));
+    rec.curve.converge_gen = j.value("converge_gen", 0);
 
-    auto find_int = [&](const char *key) -> int {
-        std::string k = std::string("\"") + key + "\"";
-        auto pos = content.find(k);
-        if (pos == std::string::npos) return INT_MAX;
-        pos = content.find(':', pos);
-        if (pos == std::string::npos) return INT_MAX;
-        return static_cast<int>(std::atoll(content.c_str() + pos + 1));
-    };
-
-    rec.best_fitness = find_int("best_fitness");
-    rec.unique_solutions = find_int("unique_solutions");
-    if (rec.unique_solutions < 0) rec.unique_solutions = 0;
-
-    int cg = find_int("converge_gen");
-    rec.curve.converge_gen = (cg == INT_MAX) ? 0 : cg;
-
-    auto find_array = [&](const char *key) -> std::pair<size_t, size_t> {
-        std::string k = std::string("\"") + key + "\"";
-        auto pos = content.find(k);
-        if (pos == std::string::npos) return {std::string::npos, std::string::npos};
-        auto bstart = content.find('[', pos);
-        if (bstart == std::string::npos) return {std::string::npos, std::string::npos};
-        auto bend = content.find(']', bstart);
-        return {bstart + 1, bend};
-    };
-
-    auto [ss, se] = find_array("solution");
-    if (ss != std::string::npos) {
-        std::istringstream iss(content.substr(ss, se - ss));
-        char c; int v;
-        while (iss >> v) { rec.solution.push_back(static_cast<char>(v)); iss >> c; }
-    }
-
-    auto [gs, ge] = find_array("change_gens");
-    if (gs != std::string::npos) {
-        std::istringstream iss(content.substr(gs, ge - gs));
-        char c; int v;
-        while (iss >> v) { rec.curve.change_gens.push_back(v); iss >> c; }
-    }
-
-    auto [vs, ve] = find_array("change_values");
-    if (vs != std::string::npos) {
-        std::istringstream iss(content.substr(vs, ve - vs));
-        char c; int v;
-        while (iss >> v) { rec.curve.change_values.push_back(v); iss >> c; }
-    }
+    if (j.contains("solution"))
+        for (int v : j["solution"]) rec.solution.push_back(static_cast<char>(v));
+    if (j.contains("change_gens"))
+        rec.curve.change_gens = j["change_gens"].get<std::vector<int>>();
+    if (j.contains("change_values"))
+        rec.curve.change_values = j["change_values"].get<std::vector<int>>();
 }
 
 static void write_json(const Record &rec, const char *path)
 {
-    std::FILE *f = std::fopen(path, "w");
+    std::ofstream f(path);
     if (!f) {
         std::fprintf(stderr, "Warning: could not write %s\n", path);
         return;
     }
-
-    std::fprintf(f, "{\n");
-    std::fprintf(f, "  \"best_fitness\": %d,\n", rec.best_fitness);
-    std::fprintf(f, "  \"unique_solutions\": %d,\n", rec.unique_solutions);
-
-    std::fprintf(f, "  \"solution\": [");
-    for (size_t i = 0; i < rec.solution.size(); i++)
-        std::fprintf(f, "%s%d", i ? ", " : "", (int)(unsigned char)rec.solution[i]);
-    std::fprintf(f, "],\n");
-
-    std::fprintf(f, "  \"converge_gen\": %d,\n", rec.curve.converge_gen);
-    std::fprintf(f, "  \"change_gens\": [");
-    for (size_t i = 0; i < rec.curve.change_gens.size(); i++)
-        std::fprintf(f, "%s%d", i ? ", " : "", rec.curve.change_gens[i]);
-    std::fprintf(f, "],\n");
-    std::fprintf(f, "  \"change_values\": [");
-    for (size_t i = 0; i < rec.curve.change_values.size(); i++)
-        std::fprintf(f, "%s%d", i ? ", " : "", rec.curve.change_values[i]);
-    std::fprintf(f, "]\n");
-
-    std::fprintf(f, "}\n");
-    std::fclose(f);
+    nlohmann::json j = {
+        {"best_fitness",    rec.best_fitness},
+        {"unique_solutions",rec.unique_solutions},
+        {"solution",        std::vector<int>(rec.solution.begin(), rec.solution.end())},
+        {"converge_gen",    rec.curve.converge_gen},
+        {"change_gens",     rec.curve.change_gens},
+        {"change_values",   rec.curve.change_values},
+    };
+    f << j.dump(2) << '\n';
 }
 
 static int lock_acquire(const char *path)
@@ -550,7 +497,7 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
     int m = p.servers;
 
     GAResult out;
-    SolHashSet shs(n);
+    SolHashSet sol_counter(n);
     using clock = std::chrono::steady_clock;
     const auto start_time = clock::now();
     const auto deadline = start_time +
@@ -568,7 +515,6 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
     // appended only when the running best improves.
     ConvergenceCurve restart_curve;
 
-    int best_fit = INT_MAX;
     int g_idx = 0;
     int restarts_done = 0;
 
@@ -598,7 +544,7 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
 
         for (int i = 0; i < p.pop_size; i++) {
             if (pop_fit[i] < restart_best) restart_best = pop_fit[i];
-            shs.offer(pop.data() + i * n, pop_fit[i], g_idx);
+            sol_counter.offer(pop.data() + i * n, pop_fit[i], g_idx);
         }
         record_change(0, restart_best);
         g_idx++;
@@ -651,7 +597,7 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
             int prev_best = restart_best;
             for (int i = 0; i < p.pop_size; i++) {
                 if (pop_fit[i] < restart_best) restart_best = pop_fit[i];
-                shs.offer(pop.data() + i * n, pop_fit[i], g_idx);
+                sol_counter.offer(pop.data() + i * n, pop_fit[i], g_idx);
             }
             if (restart_best < prev_best) record_change(gen + 1, restart_best);
             gens_run++;
@@ -680,10 +626,10 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
     auto end_time = clock::now();
     out.elapsed_sec             = std::chrono::duration<double>(end_time - start_time).count();
     out.restarts_done           = restarts_done;
-    out.record.best_fitness     = best_fit;
-    out.record.unique_solutions = shs.count;
-    out.first_gen               = shs.first_gen;
-    const char *sol = shs.get_first_solution();
+    out.record.best_fitness     = sol_counter.best_fitness();
+    out.record.unique_solutions = sol_counter.count();
+    out.first_gen               = sol_counter.first_gen();
+    const char *sol = sol_counter.solution();
     if (sol) out.record.solution.assign(sol, sol + n);
     return out;
 }
