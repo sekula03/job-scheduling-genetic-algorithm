@@ -20,14 +20,15 @@
 constexpr int MAX_SERVERS_CAP = 16;
 
 struct GAParams {
-    int    pop_size        = 10000;
-    int    mating_pool     = 2000;
-    int    num_generations = 5000;
-    double crossover_rate  = 0.90;
-    int    restarts        = 0;
-    int    time_limit      = 720;
-    int    servers         = 2;
-    int    seed_count      = 0;
+    int    pop_size   = 10000;
+    int    pool_size  = 2000;
+    int    gens       = 5000;
+    double c_rate     = 0.90;
+    int    restarts   = 0;
+    int    time_limit = 720;
+    int    servers    = 2;
+    int    seeds      = 0;
+    bool   elitism    = false;
 };
 
 class RNG {
@@ -376,15 +377,13 @@ static void decimation(const std::vector<int> &pop_fit, std::vector<int> &mating
         mating_pool[i] = ranked[i].idx;
 }
 
-/* ── persistent result data (JSON per m) ──────────────────────── */
 // Sparse convergence curve: only the generations at which the running best
-// changed are stored (change_gens[i] -> change_values[i]). The dense
-// cumulative-min curve is a step function, so these transition points
-// reconstruct it exactly. converge_gen is the generation the best was reached.
+// changed are stored (gens[i] -> values[i]).
 struct ConvergenceCurve {
-    int converge_gen = 0;
-    std::vector<int> change_gens;
-    std::vector<int> change_values;
+    std::vector<int> gens;
+    std::vector<int> values;
+
+    int converge_gen() const { return gens.empty() ? 0 : gens.back(); }
 };
 
 struct Record {
@@ -403,14 +402,12 @@ static void read_json(Record &rec, const char *path)
 
     rec.best_fitness       = j.value("best_fitness", INT_MAX);
     rec.unique_solutions   = std::max(0, j.value("unique_solutions", 0));
-    rec.curve.converge_gen = j.value("converge_gen", 0);
-
     if (j.contains("solution"))
         for (int v : j["solution"]) rec.solution.push_back(static_cast<char>(v));
     if (j.contains("change_gens"))
-        rec.curve.change_gens = j["change_gens"].get<std::vector<int>>();
+        rec.curve.gens = j["change_gens"].get<std::vector<int>>();
     if (j.contains("change_values"))
-        rec.curve.change_values = j["change_values"].get<std::vector<int>>();
+        rec.curve.values = j["change_values"].get<std::vector<int>>();
 }
 
 static void write_json(const Record &rec, const char *path)
@@ -424,9 +421,9 @@ static void write_json(const Record &rec, const char *path)
         {"best_fitness",    rec.best_fitness},
         {"unique_solutions",rec.unique_solutions},
         {"solution",        std::vector<int>(rec.solution.begin(), rec.solution.end())},
-        {"converge_gen",    rec.curve.converge_gen},
-        {"change_gens",     rec.curve.change_gens},
-        {"change_values",   rec.curve.change_values},
+        {"converge_gen",    rec.curve.converge_gen()},
+        {"change_gens",     rec.curve.gens},
+        {"change_values",   rec.curve.values},
     };
     f << j.dump(2) << '\n';
 }
@@ -446,7 +443,7 @@ static void lock_release(int fd)
     }
 }
 
-// Lock, re-read disk, keep-best merge, write; the lock spans read+decide+write
+// Lock, read disk, keep best, merge, write; the lock spans read+decide+write
 // so concurrent processes can't clobber a better value. Returns true if written.
 static bool commit_if_best(const Record &mine, const char *path)
 {
@@ -468,9 +465,9 @@ static bool commit_if_best(const Record &mine, const char *path)
             disk.unique_solutions = mine.unique_solutions;
             changed = true;
         }
-        if (!mine.curve.change_gens.empty() &&
-            (disk.curve.change_gens.empty() ||
-             mine.curve.converge_gen < disk.curve.converge_gen)) {
+        if (!mine.curve.gens.empty() &&
+            (disk.curve.gens.empty() ||
+             mine.curve.converge_gen() < disk.curve.converge_gen())) {
             disk.curve = mine.curve;
             changed = true;
         }
@@ -481,9 +478,6 @@ static bool commit_if_best(const Record &mine, const char *path)
     return changed;
 }
 
-/* ── run GA ────────────────────────────────────────────────────── */
-// All outputs of a run. `record` is the persistable subset (best_fitness,
-// unique_solutions, solution, curve); the rest are ephemeral run metrics.
 struct GAResult {
     Record record;
     double elapsed_sec   = 0.0;
@@ -509,7 +503,7 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
     std::vector<int> pop_fit(p.pop_size);
     std::vector<char> off(p.pop_size * n);
     std::vector<int> off_fit(p.pop_size);
-    std::vector<int> mpool(p.mating_pool);
+    std::vector<int> pool(p.pool_size);
 
     // Per-restart convergence curve, built sparsely: a transition point is
     // appended only when the running best improves.
@@ -526,9 +520,8 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
 
     // Append a transition point (generation, new running best) to the curve.
     auto record_change = [&](int gen, int value) {
-        restart_curve.change_gens.push_back(gen);
-        restart_curve.change_values.push_back(value);
-        restart_curve.converge_gen = gen;
+        restart_curve.gens.push_back(gen);
+        restart_curve.values.push_back(value);
     };
 
     for (int r = 0; ; r++) {
@@ -540,7 +533,22 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
         restart_curve = ConvergenceCurve{};
 
         init_population(pop.data(), pop_fit.data(), times.data(),
-                        n, m, p.pop_size, p.seed_count);
+                        n, m, p.pop_size, p.seeds);
+
+        // Elitism: carry the global-best genome so far into a uniform-random
+        // slot (the last one), preserving the LPT and rand_perm seeds; falls
+        // back to slot 0 only when every slot is a seed (seeds == pop_size).
+        // No-op on restart 0 (solution() null). solution() must be read before
+        // any offer() this restart, since offer() may resize/clear the
+        // SolHashSet storage the returned pointer refers to.
+        if (p.elitism) {
+            const char *best = sol_counter.solution();
+            if (best) {
+                int slot = (p.seeds < p.pop_size) ? p.pop_size - 1 : 0;
+                std::memcpy(pop.data() + slot * n, best, n);
+                pop_fit[slot] = sol_counter.best_fitness();
+            }
+        }
 
         for (int i = 0; i < p.pop_size; i++) {
             if (pop_fit[i] < restart_best) restart_best = pop_fit[i];
@@ -550,27 +558,27 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
         g_idx++;
 
         bool time_expired = false;
-        for (int gen = 0; gen < p.num_generations - 1; gen++) {
+        for (int gen = 0; gen < p.gens - 1; gen++) {
 
             if (clock::now() >= deadline) {
                 time_expired = true;
                 break;
             }
 
-            decimation(pop_fit, mpool);
+            decimation(pop_fit, pool);
 
             int oc = 0;
             while (oc < p.pop_size) {
-                int pi1 = mpool[RNG::rand_int(p.mating_pool)];
-                int pi2 = mpool[RNG::rand_int(p.mating_pool)];
-                while (pi2 == pi1) pi2 = mpool[RNG::rand_int(p.mating_pool)];
+                int pi1 = pool[RNG::rand_int(p.pool_size)];
+                int pi2 = pool[RNG::rand_int(p.pool_size)];
+                while (pi2 == pi1) pi2 = pool[RNG::rand_int(p.pool_size)];
 
                 char *p1 = pop.data() + pi1 * n;
                 char *p2 = pop.data() + pi2 * n;
                 char *c1 = off.data() + oc * n;
                 char *c2 = off.data() + (oc + 1) * n;
 
-                if (RNG::rand_double() < p.crossover_rate) {
+                if (RNG::rand_double() < p.c_rate) {
                     int pt = 1 + RNG::rand_int(n - 1);
                     std::memcpy(c1,      p1,      pt       * sizeof(char));
                     std::memcpy(c1 + pt, p2 + pt, (n - pt) * sizeof(char));
@@ -610,14 +618,14 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
         // faster convergence. This is what gets merged to disk.
         if (restart_best < local_best_fit ||
             (restart_best == local_best_fit &&
-             restart_curve.converge_gen < local_best_cg)) {
+             restart_curve.converge_gen() < local_best_cg)) {
             local_best_fit = restart_best;
-            local_best_cg = restart_curve.converge_gen;
+            local_best_cg = restart_curve.converge_gen();
             out.record.curve = restart_curve;
         }
 
         std::fprintf(stderr, "  r=%d  local_best=%d  converged_at_gen=%d/%d%s\n",
-                     r, restart_best, restart_curve.converge_gen, gens_run,
+                     r, restart_best, restart_curve.converge_gen(), gens_run,
                      time_expired ? "  (time expired)" : "");
 
         if (time_expired) break;
@@ -671,9 +679,9 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
         else if (std::strcmp(argv[i], "-m") == 0 && i + 1 < argc)
             mating_pool_pct = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-g") == 0 && i + 1 < argc)
-            p.num_generations = std::atoi(argv[++i]);
+            p.gens = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-c") == 0 && i + 1 < argc)
-            p.crossover_rate = std::atoi(argv[++i]) / 100.0;
+            p.c_rate = std::atoi(argv[++i]) / 100.0;
         else if (std::strcmp(argv[i], "-r") == 0 && i + 1 < argc)
             p.restarts = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-s") == 0 && i + 1 < argc)
@@ -682,6 +690,8 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
             p.time_limit = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-k") == 0 && i + 1 < argc)
             seed_pct = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "-e") == 0)
+            p.elitism = true;
     }
 
     if (p.servers < 2 || p.servers > MAX_SERVERS_CAP) {
@@ -696,7 +706,7 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
         std::fprintf(stderr, "Error: parameter 'mating pool' must be between 1 and 100\n");
         return -1;
     }
-    if (p.num_generations < 1) {
+    if (p.gens < 1) {
         std::fprintf(stderr, "Error: parameter 'generations'  must be >= 1\n");
         return -1;
     }
@@ -709,11 +719,8 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
         return -1;
     }
 
-    p.mating_pool = std::max(2, p.pop_size * mating_pool_pct / 100);
-    p.seed_count  = (seed_pct > 0)
-        ? std::max(1, p.mating_pool * seed_pct / 100)
-        : 0;
-    p.seed_count = std::min(p.seed_count, p.pop_size);
+    p.pool_size = std::max(2, p.pop_size * mating_pool_pct / 100);
+    p.seeds  = (seed_pct > 0) ? std::max(1, p.pop_size * seed_pct / 100) : 0;
     return 0;
 }
 
@@ -739,6 +746,8 @@ static std::string input_basename(const std::string &input_file)
       -c  N     Crossover rate %           (default: 90)
       -r  N     Max restarts (0=unlimited)  (default: 0)
       -t  N     Time limit in minutes (>=1) (default: 720)
+      -k  N     Seed pool %% (0=off)         (default: 0)
+      -e        Elitism: carry best-so-far into next restart (default: off)
 */
 int main(int argc, char **argv)
 {
@@ -761,12 +770,13 @@ int main(int argc, char **argv)
 
     std::fprintf(stderr, "Config: POP=%d POOL=%d GEN=%d"
                  " RESTARTS=%s CROSS=%.0f%% MUT=1/%d SERVERS=%d"
-                 " TIME=%dmin\n",
-                 params.pop_size, params.mating_pool, params.num_generations,
+                 " TIME=%dmin MODE=%s\n",
+                 params.pop_size, params.pool_size, params.gens,
                  restarts_str.c_str(),
-                 params.crossover_rate * 100.0,
+                 params.c_rate * 100.0,
                  static_cast<int>(times.size()),
-                 m, params.time_limit);
+                 m, params.time_limit,
+                 params.elitism ? "elitism" : "standard");
 
     char json_path[512];
     mkdir(results_dir.c_str(), 0755);
