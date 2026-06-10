@@ -7,14 +7,13 @@ Old schema (per-m result files and curves/ sidecars):
     {... "curves": [ {"converge_gen": G, "change_gens":[...], "change_values":[...]}, ...]}
 
 New schema: a single best curve, stored sparsely at the top level (no
-"curves" array). Among the stored curves the best is the one with the
-smallest converge_gen (all stored curves share best_fitness).
+"curves" array). The best curve is the first stored one (all stored
+curves share best_fitness).
 
     {
       "best_fitness": <int>,
       "unique_solutions": <int>,   # result files only
       "solution": [...],           # result files only
-      "converge_gen": <int>,
       "change_gens": [...],
       "change_values": [...]
     }
@@ -47,21 +46,15 @@ def sparsify(values):
 
 
 def best_curve(curves):
-    """Pick the curve with the smallest converge_gen (fastest convergence)."""
-    return min(curves, key=lambda c: c.get("converge_gen", 1 << 62))
+    """Pick the best curve: the first stored one."""
+    return curves[0]
 
 
 def to_sparse(curve):
-    """Return (converge_gen, change_gens, change_values) for one curve."""
+    """Return (change_gens, change_values) for one curve."""
     if "change_gens" in curve and "change_values" in curve:
-        gens = list(curve["change_gens"])
-        vals = list(curve["change_values"])
-        cg = curve.get("converge_gen", gens[-1] if gens else 0)
-        return cg, gens, vals
-    values = curve.get("values", [])
-    gens, vals = sparsify(values)
-    cg = curve.get("converge_gen", len(values) - 1 if values else 0)
-    return cg, gens, vals
+        return list(curve["change_gens"]), list(curve["change_values"])
+    return sparsify(curve.get("values", []))
 
 
 def render(data):
@@ -77,11 +70,10 @@ def render(data):
 
     curves = data.get("curves", [])
     if curves:
-        cg, gens, vals = to_sparse(best_curve(curves))
+        gens, vals = to_sparse(best_curve(curves))
     else:
-        cg, gens, vals = 0, [], []
+        gens, vals = [], []
 
-    lines.append(f'  "converge_gen": {cg},')
     lines.append(f'  "change_gens": [{", ".join(str(x) for x in gens)}],')
     lines.append(f'  "change_values": [{", ".join(str(x) for x in vals)}]')
     lines.append("}")
