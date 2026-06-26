@@ -1,12 +1,20 @@
+#!/usr/bin/env python3
+"""Print distribution statistics for a single job-durations file.
+
+Reads whitespace-separated integers from a .txt file and prints basic
+statistics, spread, shape, concentration and quantiles.
+
+Usage:
+  python scripts/analyze_data.py jobs0.txt
+  python scripts/analyze_data.py path/to/any_file.txt
+"""
+
 import math
+import os
 import sys
 
-def load_jobs(path):
-    vals = []
-    with open(path) as f:
-        for line in f:
-            vals.extend(int(x) for x in line.split())
-    return vals
+from jobsio import load_jobs
+
 
 def analyze(name, data):
     n = len(data)
@@ -57,37 +65,19 @@ def analyze(name, data):
         print(f"    P{p:<3}           {s[idx]:>15,}")
     print()
 
-    print(f"  Scheduling impact:")
-    perfect_m2 = total / 2
-    print(f"    Perfect m=2:   {perfect_m2:>15,.1f}  (total / 2)")
-    print(f"    Max task:      {s[-1]:>15,}  ({s[-1]/perfect_m2*100:.1f}% of perfect m=2)")
-    if s[-1] > perfect_m2:
-        print(f"    *** Max task EXCEEDS perfect m=2 — hard lower bound ***")
-    slack = perfect_m2 - s[-1]
-    print(f"    Slack:         {slack:>15,.1f}  (room to redistribute)")
-    print(f"    Slack/mean:    {slack/mean:>15.1f}   tasks worth of slack")
-    print()
+def main(argv):
+    if len(argv) != 2:
+        sys.exit("Usage: python scripts/analyze_data.py <file.txt>")
+    name = argv[1]
+    if not name.lower().endswith(".txt"):
+        sys.exit(f"Error: expected a .txt file, got '{name}'")
+    if os.path.basename(name) != name:
+        sys.exit(f"Error: pass a bare filename in the project root, not a path: '{name}'")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(root, name)
+    if not os.path.isfile(path):
+        sys.exit(f"Error: '{name}' not found in project root")
+    analyze(name, load_jobs(path))
 
-jobs0 = load_jobs("jobs0.txt")
-jobs1 = load_jobs("jobs1.txt")
-
-analyze("jobs0.txt", jobs0)
-analyze("jobs1.txt", jobs1)
-
-print("="*65)
-print("  Comparison summary")
-print("="*65)
-print()
-cv_0 = math.sqrt(sum((x - sum(jobs0)/len(jobs0))**2 for x in jobs0) / len(jobs0)) / (sum(jobs0)/len(jobs0))
-cv_1 = math.sqrt(sum((x - sum(jobs1)/len(jobs1))**2 for x in jobs1) / len(jobs1)) / (sum(jobs1)/len(jobs1))
-print(f"  {'Metric':<25} {'jobs0.txt':>15} {'jobs1.txt':>15}")
-print(f"  {'─'*25} {'─'*15} {'─'*15}")
-print(f"  {'n':<25} {len(jobs0):>15,} {len(jobs1):>15,}")
-print(f"  {'CV (std/mean)':<25} {cv_0:>15.4f} {cv_1:>15.4f}")
-print(f"  {'Max/Min':<25} {max(jobs0)/min(jobs0):>15.1f}x {max(jobs1)/min(jobs1):>15.1f}x")
-print(f"  {'Max/Mean':<25} {max(jobs0)/(sum(jobs0)/len(jobs0)):>15.2f}x {max(jobs1)/(sum(jobs1)/len(jobs1)):>15.2f}x")
-s0 = sorted(jobs0)
-s1 = sorted(jobs1)
-print(f"  {'Top 5% share':<25} {sum(s0[-len(s0)//20:]) / sum(s0) * 100:>14.1f}% {sum(s1[-len(s1)//20:]) / sum(s1) * 100:>14.1f}%")
-print(f"  {'Skewness':<25} {sum(((x - sum(jobs0)/len(jobs0)) / (math.sqrt(sum((x - sum(jobs0)/len(jobs0))**2 for x in jobs0) / len(jobs0))))**3 for x in jobs0) / len(jobs0):>15.3f} {sum(((x - sum(jobs1)/len(jobs1)) / (math.sqrt(sum((x - sum(jobs1)/len(jobs1))**2 for x in jobs1) / len(jobs1))))**3 for x in jobs1) / len(jobs1):>15.3f}")
-print()
+if __name__ == "__main__":
+    main(sys.argv)

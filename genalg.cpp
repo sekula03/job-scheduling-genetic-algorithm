@@ -9,7 +9,6 @@
 #include <vector>
 #include <string>
 #include <fstream>
-#include <sstream>
 #include <chrono>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -464,7 +463,7 @@ struct Record {
     void to_json(const char *path) const
     {
         std::ofstream f(path);
-        if (!f) { std::printf("Error: could not write %s\n", path); return; }
+        if (!f) { std::fprintf(stderr, "Error: could not write %s\n", path); return; }
         nlohmann::json j = {
             {"best_fitness",    best_fitness},
             {"unique_solutions",unique_solutions},
@@ -616,23 +615,36 @@ static GAResult run_ga(const std::vector<int> &times, const GAParams &p)
     return out;
 }
 
-// read input file (whitespace-separated values)
+// read input file: whitespace-separated positive integers. Rejects the entire
+// file and returns no values if any token is not a valid positive integer.
 static int read_jobs(const char *filename, std::vector<int> &out)
 {
     std::ifstream f(filename);
-    if (!f) { std::printf("Error: could not open %s\n", filename); return -1; }
+    if (!f) { std::fprintf(stderr, "error: could not open %s\n", filename); return -1; }
 
-    std::string line;
-    while (std::getline(f, line)) {
-        std::istringstream iss(line);
-        int val;
-        while (iss >> val) {
-            out.push_back(val);
+    int val;
+    while (f >> val) {
+        if (val <= 0) {
+            std::fprintf(stderr, "error: %s: job times must be positive integers (got '%d')\n", filename, val);
+            out.clear();
+            return -1;
         }
+        out.push_back(val);
+    }
+
+    // A failed extraction that did not reach EOF means a malformed (non-integer) token;
+    // recover it from the stream so it can be named in the error.
+    if (!f.eof()) {
+        f.clear();
+        std::string bad;
+        f >> bad;
+        std::fprintf(stderr, "error: %s: invalid (non-integer) value '%s'\n", filename, bad.c_str());
+        out.clear();
+        return -1;
     }
 
     if (out.empty()) {
-        std::printf("Error: %s: no job times found\n", filename);
+        std::fprintf(stderr, "error: %s: no job times found\n", filename);
         return -1;
     }
 
@@ -642,6 +654,7 @@ static int read_jobs(const char *filename, std::vector<int> &out)
 static int parse_args(int argc, char **argv, GAParams &p, std::string &input_file)
 {
     int mating_pool_pct = 20;
+    int cross_pct = 90;
     int seed_pct = 0;
     input_file = "jobs0.txt";
 
@@ -655,7 +668,7 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
         else if (std::strcmp(argv[i], "-g") == 0 && i + 1 < argc)
             p.gens = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-c") == 0 && i + 1 < argc)
-            p.c_rate = std::atoi(argv[++i]) / 100.0;
+            cross_pct = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-r") == 0 && i + 1 < argc)
             p.restarts = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "-s") == 0 && i + 1 < argc)
@@ -676,12 +689,24 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
         std::fprintf(stderr, "Error: parameter 'population size' must be >= 2\n");
         return -1;
     }
+    if (p.pop_size % 2 != 0) {
+        std::fprintf(stderr, "Error: parameter 'population size' must be even\n");
+        return -1;
+    }
     if (mating_pool_pct < 1 || mating_pool_pct > 100) {
         std::fprintf(stderr, "Error: parameter 'mating pool percentage' must be between 1 and 100\n");
         return -1;
     }
     if (p.gens < 1) {
         std::fprintf(stderr, "Error: parameter 'number of generations'  must be >= 1\n");
+        return -1;
+    }
+    if (cross_pct < 0 || cross_pct > 100) {
+        std::fprintf(stderr, "Error: parameter 'crossover percentage' must be between 0 and 100\n");
+        return -1;
+    }
+    if (p.restarts < 0) {
+        std::fprintf(stderr, "Error: parameter 'number of restarts' must be >= 0\n");
         return -1;
     }
     if (p.time_limit < 1) {
@@ -693,6 +718,7 @@ static int parse_args(int argc, char **argv, GAParams &p, std::string &input_fil
         return -1;
     }
 
+    p.c_rate    = cross_pct / 100.0;
     p.pool_size = std::max(2, p.pop_size * mating_pool_pct / 100);
     p.seeds  = (seed_pct > 0) ? std::max(1, p.pop_size * seed_pct / 100) : 0;
     return 0;
@@ -714,7 +740,7 @@ static std::string input_basename(const std::string &input_file)
     ----  --------------------------   ----  ---  ---  ---------
     -f    Input file                   path    -    -  jobs0.txt
     -s    Number of servers            int     2   16  2
-    -p    Population size              int     2    -  10000
+    -p    Population size (even)       int     2    -  10000
     -m    Mating pool % of population  int     1  100  20
     -g    Generations per restart      int     1    -  5000
     -c    Crossover rate %             int     0  100  90
@@ -753,14 +779,14 @@ int main(int argc, char **argv)
     char output_path[512];
     std::snprintf(log_path,    sizeof(log_path),    "%s/m%d_%s_%d.log",
                   runs_dir.c_str(), m, ts, getpid());
-    std::snprintf(output_path, sizeof(output_path), "%s/output_m%d_%s_%d.json",
+    std::snprintf(output_path, sizeof(output_path), "%s/m%d_%s_%d.json",
                   runs_dir.c_str(), m, ts, getpid());
 
     std::printf("%s\n", log_path);
 
     std::FILE *log_f = std::fopen(log_path, "w");
     if (!log_f) {
-        std::printf("Error: could not open log file %s\n", log_path);
+        std::fprintf(stderr, "Error: could not open log file %s\n", log_path);
         return 1;
     }
 

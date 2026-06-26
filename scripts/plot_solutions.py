@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Plot per-server load bar charts for the best stored solutions.
+"""Plot per-server load bar charts from a dataset's best stored solutions.
 
-For every m in results_jobs{0,1}/m{N}.json that contains a solution array,
-render a bar chart of total load per server and save to
-images/solutions_<dataset>/server_loads_m{N}.png.
+Reads job durations from <dataset>.txt and, for each m (those passed, else every
+results_<dataset>/m{N}.json found), renders the stored solution as a load-per-
+server bar chart at images/solutions_<dataset>/server_loads_m{N}.png. File's name
+without extension is the dataset label.
 
 Usage:
-  python scripts/plot_solutions.py                 # both jobs0 and jobs1
-  python scripts/plot_solutions.py jobs0           # only jobs0
-  python scripts/plot_solutions.py jobs1 11 16     # only jobs1 m=11 and m=16
-  python scripts/plot_solutions.py jobs0.txt 7     # explicit jobs file + m
+  python scripts/plot_solutions.py jobs0.txt          # every m found for jobs0
+  python scripts/plot_solutions.py jobs1.txt 11 16    # only m=11 and m=16
 """
 
 import json
@@ -20,13 +19,7 @@ import sys
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter
 
-
-def load_jobs(path):
-    vals = []
-    with open(path) as f:
-        for line in f:
-            vals.extend(int(x) for x in line.split())
-    return vals
+from jobsio import load_jobs
 
 
 def server_loads(solution, jobs, m):
@@ -119,12 +112,13 @@ def main():
     datasets = []
     ms = []
     for a in args:
-        low = a.lower()
-        if low in ("jobs0", "jobs1"):
-            datasets.append((low, f"{low}.txt"))
-        elif low.endswith(".txt"):
-            base = os.path.splitext(os.path.basename(a))[0]
-            datasets.append((base, a))
+        if a.lower().endswith(".txt"):
+            if os.path.dirname(a):
+                print(f"dataset must be a .txt file in the current directory, "
+                      f"not a path: {a}", file=sys.stderr)
+                sys.exit(1)
+            label = os.path.splitext(a)[0]
+            datasets.append((label, a))
         else:
             try:
                 ms.append(int(a))
@@ -132,14 +126,16 @@ def main():
                 print(f"unrecognized argument: {a}", file=sys.stderr)
                 sys.exit(1)
 
-    if not datasets:
-        datasets = [("jobs0", "jobs0.txt"), ("jobs1", "jobs1.txt")]
+    if len(datasets) != 1:
+        print("usage: plot_solutions.py <dataset.txt> [m ...]  "
+              "(exactly one .txt required)", file=sys.stderr)
+        sys.exit(1)
 
-    for label, path in datasets:
-        if not os.path.isfile(path):
-            print(f"skipping {label}: {path} missing", file=sys.stderr)
-            continue
-        process(label, path, ms)
+    label, path = datasets[0]
+    if not os.path.isfile(path):
+        print(f"{path} not found", file=sys.stderr)
+        sys.exit(1)
+    process(label, path, ms)
 
 
 if __name__ == "__main__":
