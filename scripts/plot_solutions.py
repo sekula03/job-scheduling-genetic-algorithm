@@ -16,10 +16,12 @@ import os
 import re
 import sys
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.ticker import FuncFormatter
 
 from jobsio import load_jobs
+from plotstyle import FIGSIZE, DPI
 
 
 def server_loads(solution, jobs, m):
@@ -30,7 +32,7 @@ def server_loads(solution, jobs, m):
 
 
 def plot_one(m, loads, makespan, out_path):
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = plt.subplots(figsize=FIGSIZE)
     x = list(range(m))
     bars = ax.bar(x, loads, color="steelblue", edgecolor="black", linewidth=0.6)
 
@@ -39,7 +41,7 @@ def plot_one(m, loads, makespan, out_path):
     ax.set_xlabel("Сервер")
     ax.set_ylabel("Укупно време (милисекунде)")
     ax.set_title(f"Расподела оптерећења по серверима \u2014 {m} сервера")
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{int(v):,}"))
+    ax.tick_params(axis="y", labelleft=False)
     ax.grid(True, axis="y", alpha=0.3)
     ax.set_axisbelow(True)
 
@@ -57,7 +59,7 @@ def plot_one(m, loads, makespan, out_path):
 
     plt.tight_layout()
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    plt.savefig(out_path, dpi=150)
+    plt.savefig(out_path, dpi=DPI)
     plt.close(fig)
     print(f"  saved {out_path}", file=sys.stderr)
 

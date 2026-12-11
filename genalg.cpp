@@ -654,7 +654,7 @@ static int read_jobs(const char *filename, std::vector<int> &out)
 static int parse_args(int argc, char **argv, GAParams &p, std::string &input_file)
 {
     int mating_pool_pct = 20;
-    int cross_pct = 90;
+    int cross_pct = 80;
     int seed_pct = 0;
     input_file = "jobs0.txt";
 
@@ -735,20 +735,6 @@ static std::string input_basename(const std::string &input_file)
     return base;
 }
 
-/*
-    flag  name                         type  min  max  default
-    ----  --------------------------   ----  ---  ---  ---------
-    -f    Input file                   path    -    -  jobs0.txt
-    -s    Number of servers            int     2   16  2
-    -p    Population size (even)       int     2    -  10000
-    -m    Mating pool % of population  int     1  100  20
-    -g    Generations per restart      int     1    -  5000
-    -c    Crossover rate %             int     0  100  90
-    -r    Max restarts (0=unlimited)   int     0    -  0
-    -t    Time limit (minutes)         int     1    -  720
-    -k    Seed pool % of population    int     0  100  0
-    -e    Elitism                      -       -    -  off
-*/
 int main(int argc, char **argv)
 {
     GAParams params;
@@ -814,3 +800,4 @@ int main(int argc, char **argv)
 
     return 0;
 }
+

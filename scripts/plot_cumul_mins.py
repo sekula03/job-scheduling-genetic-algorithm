@@ -31,9 +31,10 @@ import sys
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.ticker import MaxNLocator
 
 from jobsio import load_jobs
+from plotstyle import FIGSIZE, DPI, MillionsFormatter
 
 
 def parse_m(name):
@@ -65,7 +66,7 @@ def theoretical_min(jobs_path, m):
 
 def render(sources, out, log_x, theory_opt, title):
     """sources: list of (label, gens, values). Draws all curves + theory line."""
-    fig, ax = plt.subplots(figsize=(12, 7))
+    fig, ax = plt.subplots(figsize=FIGSIZE)
 
     single_x = None
     for label, gens, values in sources:
@@ -88,13 +89,14 @@ def render(sources, out, log_x, theory_opt, title):
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         if len(sources) == 1 and single_x is not None:
             ax.set_xlim(single_x - 0.5, single_x + 1)
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f"{int(x):,}"))
-    ax.legend(loc="upper right", fontsize=9)
+    ax.yaxis.set_major_formatter(MillionsFormatter())
+    if ax.get_legend_handles_labels()[1]:
+        ax.legend(loc="upper right")
     ax.grid(True, which="both", alpha=0.3)
 
     plt.tight_layout()
     os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    plt.savefig(out, dpi=150)
+    plt.savefig(out, dpi=DPI)
     plt.close(fig)
     print(f"saved {out} ({len(sources)} curve(s))", file=sys.stderr)
 
@@ -153,12 +155,21 @@ def main():
     sources = []
     for path, label in items:
         data = load_curve(path)
-        if label is None:
-            label = os.path.splitext(os.path.basename(path))[0]
-        bf = data.get("best_fitness")
-        if bf is not None:
-            label = f"{label} ({bf:,})"
         gens, values = curve_xy(data, log_x)
+        if label is None:
+            if len(items) == 1 and len(values) == 1:
+                # Lone curve that never improved past its initial value: label
+                # it with the result itself rather than the source filename.
+                bf = data.get("best_fitness", values[0])
+                found_gen = data["change_gens"][0]
+                label = f"најбоље ({bf:,})  (нађено на генерацији {found_gen:,})"
+            elif len(items) > 1:
+                label = os.path.splitext(os.path.basename(path))[0]
+                bf = data.get("best_fitness")
+                if bf is not None:
+                    label = f"{label} ({bf:,})"
+            # else: lone multi-point curve with no explicit label — leave
+            # unlabeled so it's excluded from the legend.
         sources.append((label, gens, values))
 
     render(sources, out, log_x, theory_opt, title)

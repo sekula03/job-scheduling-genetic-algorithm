@@ -7,11 +7,11 @@
 /results_jobs0/
 /results_jobs1/
 /runs_*/
-/images/
 /curves/
 /docs/
-jobs0.txt
-jobs1.txt
+
+# Presentation template (not part of the project)
+presentation_template.pptx
 
 # Ignore CLAUDE notes and other large markdowns
 CLAUDE.md
